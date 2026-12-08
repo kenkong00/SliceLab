@@ -6,6 +6,9 @@ import {
   unlinkSync,
   existsSync,
   renameSync,
+  rmSync,
+  statSync,
+  readdirSync,
 } from "node:fs";
 import { dirname, resolve, join, extname, isAbsolute, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,6 +46,7 @@ CREATE TABLE IF NOT EXISTS categories (
   name TEXT NOT NULL,
   parent_id INTEGER,
   sort_order INTEGER DEFAULT 0,
+  dir_path TEXT,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (parent_id) REFERENCES categories(id) ON DELETE CASCADE
 );
@@ -67,6 +71,24 @@ CREATE TABLE IF NOT EXISTS images (
 
 CREATE INDEX IF NOT EXISTS idx_images_category ON images(category_id);
 CREATE INDEX IF NOT EXISTS idx_images_name ON images(name);
+
+-- 视频素材：和图片共用一套「文件夹 = 分类」，直接出现在素材库里
+CREATE TABLE IF NOT EXISTS video_sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  category_id INTEGER,
+  poster_path TEXT,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  fps REAL NOT NULL DEFAULT 24,
+  duration REAL NOT NULL DEFAULT 0,
+  frames INTEGER NOT NULL DEFAULT 0,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE SET NULL
+);
 `);
 
 // ============ Schema 迁移：为旧库添加新列 ============
@@ -114,6 +136,26 @@ CREATE INDEX IF NOT EXISTS idx_images_name ON images(name);
   console.error("[db] schema migration failed:", e);
 }
 
+// ============ 文件夹化迁移（2026-12-04） ============
+// 从这一版开始，分类 = 硬盘上的真实文件夹：data/library/<分类路径>/。
+// 旧库的图片平铺在 data/library 根目录，启动时搬进各自分类目录。
+try {
+  const catCols = db.pragma("table_info(categories)") as { name: string }[];
+  if (!catCols.some((c) => c.name === "dir_path")) {
+    db.exec("ALTER TABLE categories ADD COLUMN dir_path TEXT");
+  }
+  const vidCols = db.pragma("table_info(video_sources)") as { name: string }[];
+  for (const col of ["category_id", "poster_path", "updated_at"]) {
+    if (!vidCols.some((c) => c.name === col)) {
+      const type = col === "category_id" ? "INTEGER" : "TEXT";
+      db.exec(`ALTER TABLE video_sources ADD COLUMN ${col} ${type}`);
+    }
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_videos_category ON video_sources(category_id)");
+} catch (e) {
+  console.error("[db] folder schema migration failed:", e);
+}
+
 // ============ 文件存储辅助函数 ============
 /** 将任意名称转为安全的文件名片段（去掉路径分隔符等危险字符） */
 export function safeFileName(name: string): string {
@@ -122,14 +164,187 @@ export function safeFileName(name: string): string {
   return base || "image";
 }
 
-/** 生成素材原图的硬盘路径：data/library/<safeName>__<id>.png */
-export function imageFilePath(id: number, name: string): string {
-  return join(STORAGE_DIR, `${safeFileName(name)}__${id}.png`);
+/** 文件夹名：保留扩展点名（文件夹一般不带扩展名，但用户可能输入 a.b） */
+export function safeFolderName(name: string): string {
+  const base = String(name || "")
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
+    .replace(/^\.+$/, "_")
+    .trim();
+  return base || "新建文件夹";
+}
+
+// ============ 文件夹（分类）路径 ============
+/**
+ * 分类 = 真实文件夹：
+ *   categories.dir_path 存相对 data/library 的 POSIX 路径（如 "角色/主角"）。
+ *   图片/视频文件直接落在这个目录里。
+ */
+const folderPathCache = new Map<number, string>();
+
+export function invalidateFolderCache(): void {
+  folderPathCache.clear();
+}
+
+/** 分类对应的相对目录（"" 表示 library 根） */
+export function categoryDirRel(categoryId: number | null | undefined): string {
+  if (categoryId === null || categoryId === undefined) return "";
+  const cached = folderPathCache.get(categoryId);
+  if (cached !== undefined) return cached;
+  const row = db.prepare("SELECT dir_path FROM categories WHERE id = ?").get(categoryId) as
+    | { dir_path: string | null }
+    | undefined;
+  const rel = String(row?.dir_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  folderPathCache.set(categoryId, rel);
+  return rel;
+}
+
+/** 分类对应的绝对目录 */
+export function categoryDirAbs(categoryId: number | null | undefined): string {
+  const rel = categoryDirRel(categoryId);
+  return rel ? resolve(STORAGE_DIR, rel) : STORAGE_DIR;
+}
+
+/** 生成素材原图的硬盘路径：data/library/<分类目录>/<safeName>__<id>.png */
+export function imageFilePath(id: number, name: string, categoryId: number | null = null): string {
+  return join(categoryDirAbs(categoryId), `${safeFileName(name)}__${id}.png`);
 }
 
 /** 生成素材缩略图的硬盘路径：data/library/.thumbs/<id>.png */
 export function imageThumbPath(id: number): string {
   return join(THUMBS_DIR, `${id}.png`);
+}
+
+/** 生成视频文件的硬盘路径：data/library/<分类目录>/<safeName>__v<id>.<ext> */
+export function videoFilePath(id: number, name: string, categoryId: number | null, ext = ".mp4"): string {
+  const e = ext.startsWith(".") ? ext : `.${ext}`;
+  return join(categoryDirAbs(categoryId), `${safeFileName(name)}__v${id}${e}`);
+}
+
+/** 给目标目录里的文件挑一个不冲突的名字 */
+function uniqueFilePath(dir: string, filename: string): string {
+  const ext = extname(filename);
+  const base = filename.slice(0, filename.length - ext.length);
+  let candidate = join(dir, filename);
+  let i = 2;
+  while (existsSync(candidate)) {
+    candidate = join(dir, `${base}_${i}${ext}`);
+    i++;
+  }
+  return candidate;
+}
+
+/** 重算并写入全部分类的 dir_path（父子层级 → 物理路径） */
+export function refreshCategoryDirPaths(): Map<number, string> {
+  const rows = db
+    .prepare("SELECT id, name, parent_id FROM categories ORDER BY sort_order ASC, id ASC")
+    .all() as { id: number; name: string; parent_id: number | null }[];
+  const byParent = new Map<number | null, typeof rows>();
+  for (const r of rows) {
+    const key = r.parent_id ?? null;
+    const list = byParent.get(key) || [];
+    list.push(r);
+    byParent.set(key, list);
+  }
+  const result = new Map<number, string>();
+  const walk = (parentId: number | null, parentPath: string) => {
+    const used = new Set<string>();
+    for (const node of byParent.get(parentId) || []) {
+      let base = safeFolderName(node.name);
+      let candidate = parentPath ? `${parentPath}/${base}` : base;
+      let i = 2;
+      while (used.has(candidate.toLowerCase())) {
+        candidate = parentPath ? `${parentPath}/${base}_${i}` : `${base}_${i}`;
+        i++;
+      }
+      used.add(candidate.toLowerCase());
+      result.set(node.id, candidate);
+      walk(node.id, candidate);
+    }
+  };
+  walk(null, "");
+  const upd = db.prepare("UPDATE categories SET dir_path = ? WHERE id = ? AND (dir_path IS NULL OR dir_path <> ?)");
+  const tx = db.transaction(() => {
+    for (const [id, rel] of result) upd.run(rel, id, rel);
+  });
+  tx();
+  invalidateFolderCache();
+  return result;
+}
+
+/** 确保每个分类目录都真实存在 */
+export function ensureCategoryDirs(): number {
+  let made = 0;
+  const rows = db
+    .prepare("SELECT id, dir_path FROM categories WHERE dir_path IS NOT NULL")
+    .all() as { id: number; dir_path: string }[];
+  for (const r of rows) {
+    const abs = resolve(STORAGE_DIR, r.dir_path);
+    if (!existsSync(abs)) {
+      try {
+        mkdirSync(abs, { recursive: true });
+        made++;
+      } catch (e) {
+        console.error(`[folder] mkdir failed ${r.dir_path}:`, e);
+      }
+    }
+  }
+  return made;
+}
+
+/**
+ * 旧数据迁移：把平铺在 data/library 根目录的图片/视频搬进各自分类目录。
+ * 只在路径确实变化时执行 rename，重复启动无副作用。
+ */
+export function migrateLibraryFiles(): { images: number; videos: number } {
+  refreshCategoryDirPaths();
+  ensureCategoryDirs();
+  let images = 0;
+  let videos = 0;
+
+  const imgRows = db
+    .prepare("SELECT id, name, category_id, file_path FROM images WHERE file_path IS NOT NULL")
+    .all() as { id: number; name: string; category_id: number | null; file_path: string }[];
+  for (const r of imgRows) {
+    const cur = resolveStoredPath(r.file_path);
+    if (!cur || !existsSync(cur)) continue;
+    const dir = categoryDirAbs(r.category_id);
+    const target = join(dir, `${safeFileName(r.name)}__${r.id}.png`);
+    if (resolve(cur) === resolve(target)) continue;
+    try {
+      mkdirSync(dir, { recursive: true });
+      const finalPath = existsSync(target) ? uniqueFilePath(dir, `${safeFileName(r.name)}__${r.id}.png`) : target;
+      renameSync(cur, finalPath);
+      db.prepare("UPDATE images SET file_path = ? WHERE id = ?").run(toStoredPath(finalPath), r.id);
+      images++;
+    } catch (e) {
+      console.error(`[folder] move image ${r.id} failed:`, e);
+    }
+  }
+
+  const vidRows = db
+    .prepare("SELECT id, name, category_id, file_path FROM video_sources WHERE file_path IS NOT NULL")
+    .all() as { id: number; name: string; category_id: number | null; file_path: string }[];
+  for (const r of vidRows) {
+    const cur = resolveStoredPath(r.file_path);
+    if (!cur || !existsSync(cur)) continue;
+    const ext = extname(cur) || ".mp4";
+    const dir = categoryDirAbs(r.category_id);
+    const target = join(dir, `${safeFileName(r.name)}__v${r.id}${ext}`);
+    if (resolve(cur) === resolve(target)) continue;
+    try {
+      mkdirSync(dir, { recursive: true });
+      const finalPath = existsSync(target) ? uniqueFilePath(dir, `${safeFileName(r.name)}__v${r.id}${ext}`) : target;
+      renameSync(cur, finalPath);
+      db.prepare("UPDATE video_sources SET file_path = ? WHERE id = ?").run(toStoredPath(finalPath), r.id);
+      videos++;
+    } catch (e) {
+      console.error(`[folder] move video ${r.id} failed:`, e);
+    }
+  }
+  if (images || videos) {
+    console.log(`[folder] 已将 ${images} 张图片、${videos} 个视频归入文件夹。`);
+  }
+  return { images, videos };
 }
 
 // ============ 可移植路径：入库存相对路径，读取时按当前项目根解析 ============
@@ -211,12 +426,20 @@ export function normalizeStoredPaths(): number {
 /** 启动时迁移：把已有 BLOB 写到硬盘，更新 file_path/thumb_path，清空 BLOB */
 export function migrateBlobsToDisk(): { migrated: number } {
   const rows = db
-    .prepare(`SELECT id, name, data, thumbnail FROM images WHERE file_path IS NULL AND data IS NOT NULL`)
-    .all() as { id: number; name: string; data: Buffer; thumbnail: Buffer | null }[];
+    .prepare(
+      `SELECT id, name, category_id, data, thumbnail FROM images WHERE file_path IS NULL AND data IS NOT NULL`
+    )
+    .all() as {
+    id: number;
+    name: string;
+    category_id: number | null;
+    data: Buffer;
+    thumbnail: Buffer | null;
+  }[];
   let migrated = 0;
   for (const r of rows) {
     try {
-      const fp = imageFilePath(r.id, r.name);
+      const fp = imageFilePath(r.id, r.name, r.category_id);
       writeFileSync(fp, r.data);
       let tp: string | null = null;
       if (r.thumbnail && r.thumbnail.length > 0) {
@@ -251,6 +474,7 @@ export interface CategoryRow {
   name: string;
   parent_id: number | null;
   sort_order: number;
+  dir_path: string | null;
   created_at: string;
 }
 
@@ -301,12 +525,48 @@ export function listCategories(): CategoryRow[] {
     .all() as CategoryRow[];
 }
 
+/** 在指定父目录下挑一个不冲突的相对目录（同时避开已存在的物理目录） */
+function pickUniqueCategoryPath(
+  parentId: number | null,
+  name: string,
+  excludeId: number | null = null
+): string {
+  const parentRel = parentId ? categoryDirRel(parentId) : "";
+  const base = safeFolderName(name);
+  const taken = new Set<string>();
+  const rows = db
+    .prepare("SELECT id, dir_path FROM categories WHERE id <> ?")
+    .all(excludeId ?? -1) as { id: number; dir_path: string | null }[];
+  for (const r of rows) {
+    if (r.dir_path) taken.add(r.dir_path.toLowerCase());
+  }
+  let candidate = parentRel ? `${parentRel}/${base}` : base;
+  let i = 2;
+  while (
+    taken.has(candidate.toLowerCase()) ||
+    existsSync(resolve(STORAGE_DIR, candidate))
+  ) {
+    candidate = parentRel ? `${parentRel}/${base}_${i}` : `${base}_${i}`;
+    i++;
+  }
+  return candidate;
+}
+
 export function createCategory(name: string, parentId: number | null): CategoryRow {
-  const stmt = db.prepare(
-    `INSERT INTO categories (name, parent_id) VALUES (?, ?)`
-  );
-  const info = stmt.run(name, parentId);
-  return getCategory(info.lastInsertRowid as number)!;
+  const parent = parentId !== null ? getCategory(parentId) : undefined;
+  if (parentId !== null && !parent) throw new Error("父文件夹不存在");
+  const rel = pickUniqueCategoryPath(parentId, name);
+  const info = db
+    .prepare(`INSERT INTO categories (name, parent_id, dir_path) VALUES (?, ?, ?)`)
+    .run(name.trim(), parentId, rel);
+  const id = info.lastInsertRowid as number;
+  try {
+    mkdirSync(resolve(STORAGE_DIR, rel), { recursive: true });
+  } catch (e) {
+    console.error(`[folder] create dir failed ${rel}:`, e);
+  }
+  invalidateFolderCache();
+  return getCategory(id)!;
 }
 
 export function getCategory(id: number): CategoryRow | undefined {
@@ -315,28 +575,164 @@ export function getCategory(id: number): CategoryRow | undefined {
     .get(id) as CategoryRow | undefined;
 }
 
+/** 批量改写 images/videos 的 file_path 前缀（目录改名/移动后调用） */
+function rewriteStoredPathPrefix(oldRel: string, newRel: string): void {
+  if (!oldRel || oldRel === newRel) return;
+  const oldPrefix = `data/library/${oldRel}/`.toLowerCase();
+  const newPrefix = `data/library/${newRel}/`;
+  const tx = db.transaction(() => {
+    const upd = db.prepare("UPDATE images SET file_path = ? WHERE id = ?");
+    const rows = db
+      .prepare("SELECT id, file_path FROM images WHERE file_path IS NOT NULL")
+      .all() as { id: number; file_path: string }[];
+    for (const r of rows) {
+      if (r.file_path.toLowerCase().startsWith(oldPrefix)) {
+        upd.run(newPrefix + r.file_path.slice(`data/library/${oldRel}/`.length), r.id);
+      }
+    }
+    const updV = db.prepare("UPDATE video_sources SET file_path = ? WHERE id = ?");
+    const vrows = db
+      .prepare("SELECT id, file_path FROM video_sources WHERE file_path IS NOT NULL")
+      .all() as { id: number; file_path: string }[];
+    for (const r of vrows) {
+      if (r.file_path.toLowerCase().startsWith(oldPrefix)) {
+        updV.run(newPrefix + r.file_path.slice(`data/library/${oldRel}/`.length), r.id);
+      }
+    }
+  });
+  tx();
+}
+
+/**
+ * 更新文件夹：改名 / 移动（可同时）。
+ * 物理目录一起搬家，子文件夹与其中所有图片/视频路径同步更新。
+ */
+export function updateCategoryFolder(
+  id: number,
+  patch: { name?: string; parentId?: number | null }
+): CategoryRow {
+  const cur = getCategory(id);
+  if (!cur) throw new Error("文件夹不存在");
+  const newParent = patch.parentId !== undefined ? patch.parentId : cur.parent_id;
+  if (newParent !== null) {
+    if (newParent === id) throw new Error("不能把文件夹移动到自身下");
+    let walk: number | null = newParent;
+    while (walk !== null) {
+      const row = getCategory(walk);
+      if (!row) break;
+      if (row.parent_id === id || walk === id) throw new Error("不能把文件夹移动到它的子文件夹下");
+      walk = row.parent_id;
+    }
+  }
+  const newName = (patch.name ?? cur.name).trim();
+  if (!newName) throw new Error("文件夹名称不能为空");
+
+  // 旧库可能还没算过 dir_path：先补一次
+  if (!cur.dir_path) refreshCategoryDirPaths();
+  const fresh = getCategory(id)!;
+  const oldRel = fresh.dir_path || "";
+  const newRel = pickUniqueCategoryPath(newParent, newName, id);
+
+  if (oldRel && newRel && oldRel !== newRel) {
+    const oldAbs = resolve(STORAGE_DIR, oldRel);
+    const newAbs = resolve(STORAGE_DIR, newRel);
+    try {
+      if (existsSync(oldAbs) && !existsSync(newAbs)) {
+        mkdirSync(dirname(newAbs), { recursive: true });
+        renameSync(oldAbs, newAbs);
+      }
+    } catch (e) {
+      console.error(`[folder] rename dir ${oldRel} -> ${newRel} failed:`, e);
+      throw new Error("文件夹改名失败（可能被占用），请关闭占用该目录的程序后重试");
+    }
+  }
+
+  const tx = db.transaction(() => {
+    // 节点自身
+    db.prepare("UPDATE categories SET name = ?, parent_id = ?, dir_path = ? WHERE id = ?").run(
+      newName,
+      newParent,
+      newRel,
+      id
+    );
+    // 所有后代：前缀替换
+    if (oldRel) {
+      const childRows = db
+        .prepare("SELECT id, dir_path FROM categories WHERE dir_path LIKE ?")
+        .all(`${oldRel}/%`) as { id: number; dir_path: string }[];
+      const upd = db.prepare("UPDATE categories SET dir_path = ? WHERE id = ?");
+      for (const c of childRows) {
+        upd.run(newRel + c.dir_path.slice(oldRel.length), c.id);
+      }
+    }
+  });
+  tx();
+  rewriteStoredPathPrefix(oldRel, newRel);
+  invalidateFolderCache();
+  try {
+    mkdirSync(resolve(STORAGE_DIR, newRel), { recursive: true });
+  } catch { /* ignore */ }
+  return getCategory(id)!;
+}
+
 export function renameCategory(id: number, name: string): void {
-  db.prepare(`UPDATE categories SET name = ? WHERE id = ?`).run(name, id);
+  updateCategoryFolder(id, { name });
 }
 
 export function moveCategory(id: number, parentId: number | null): void {
-  // 防止把分类移动到自己或其后代下面
-  if (parentId !== null) {
-    if (parentId === id) throw new Error("不能将分类移动到自身下");
-    let cur: number | null = parentId;
-    while (cur !== null) {
-      const row = getCategory(cur);
-      if (!row) break;
-      if (row.parent_id === id) throw new Error("不能将分类移动到其子分类下");
-      cur = row.parent_id;
-    }
-  }
-  db.prepare(`UPDATE categories SET parent_id = ? WHERE id = ?`).run(parentId, id);
+  updateCategoryFolder(id, { parentId });
 }
 
+/**
+ * 删除文件夹：内容和子文件夹全部上移到上一级，再删掉空目录。
+ * 这样不会误删素材，也符合「删除分类但保留文件」的预期。
+ */
 export function deleteCategory(id: number): void {
-  // 子分类被 CASCADE 删除，图片的 category_id 被 SET NULL
-  db.prepare(`DELETE FROM categories WHERE id = ?`).run(id);
+  const cur = getCategory(id);
+  if (!cur) return;
+  const parentId = cur.parent_id;
+  const parentAbs = categoryDirAbs(parentId);
+  const oldRel = cur.dir_path || "";
+  const oldAbs = oldRel ? resolve(STORAGE_DIR, oldRel) : "";
+
+  // 1) 直属图片 / 视频搬到父目录
+  const imgIds = (
+    db.prepare("SELECT id FROM images WHERE category_id = ?").all(id) as { id: number }[]
+  ).map((r) => r.id);
+  for (const imgId of imgIds) moveImage(imgId, parentId);
+  const vidIds = (
+    db.prepare("SELECT id FROM video_sources WHERE category_id = ?").all(id) as { id: number }[]
+  ).map((r) => r.id);
+  for (const vidId of vidIds) moveVideo(vidId, parentId);
+
+  // 2) 子文件夹上移
+  const children = db
+    .prepare("SELECT id FROM categories WHERE parent_id = ?")
+    .all(id) as { id: number }[];
+  for (const c of children) updateCategoryFolder(c.id, { parentId });
+
+  // 3) 目录里可能还有没入库的散文件：一并搬到父目录
+  if (oldAbs && existsSync(oldAbs)) {
+    try {
+      mkdirSync(parentAbs, { recursive: true });
+      for (const name of readdirSync(oldAbs)) {
+        const src = join(oldAbs, name);
+        try {
+          const st = statSync(src);
+          if (st.isDirectory()) continue;
+          renameSync(src, uniqueFilePath(parentAbs, name));
+        } catch { /* ignore */ }
+      }
+      try {
+        rmSync(oldAbs, { recursive: true, force: true });
+      } catch { /* ignore */ }
+    } catch (e) {
+      console.error(`[folder] cleanup ${oldRel} failed:`, e);
+    }
+  }
+
+  db.prepare("DELETE FROM categories WHERE id = ?").run(id);
+  invalidateFolderCache();
 }
 
 // ============ Images ============
@@ -359,7 +755,7 @@ export function listImages(opts: {
   }
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
   // 钳制分页参数，避免超大 limit / 负数 offset 拖垮服务
-  const limit = Math.min(Math.max(Math.floor(opts.limit ?? 100) || 100, 1), 500);
+  const limit = Math.min(Math.max(Math.floor(opts.limit ?? 100) || 100, 1), 5000);
   const offset = Math.max(Math.floor(opts.offset ?? 0) || 0, 0);
 
   const total = (
@@ -577,9 +973,11 @@ function writeImageFiles(
   id: number,
   name: string,
   data: Buffer,
-  thumbnail?: Buffer | null
+  thumbnail?: Buffer | null,
+  categoryId: number | null = null
 ): { fp: string; tp: string | null } {
-  const fp = imageFilePath(id, name);
+  const fp = imageFilePath(id, name, categoryId);
+  mkdirSync(dirname(fp), { recursive: true });
   writeFileSync(fp, data);
 
   let thumbBuf = thumbnail && thumbnail.length > 0 ? thumbnail : downscalePng(data, THUMB_MAX);
@@ -629,7 +1027,7 @@ export function createImage(input: CreateImageInput): number {
   );
   const id = info.lastInsertRowid as number;
   // 写入硬盘（原图 + 缩略图），并清空 BLOB
-  const { fp, tp } = writeImageFiles(id, input.name, input.data, input.thumbnail);
+  const { fp, tp } = writeImageFiles(id, input.name, input.data, input.thumbnail, input.category_id ?? null);
   db.prepare(
     `UPDATE images SET file_path = ?, thumb_path = ?, data = NULL, thumbnail = NULL WHERE id = ?`
   ).run(toStoredPath(fp), tp ? toStoredPath(tp) : null, id);
@@ -667,20 +1065,21 @@ export function createImagesBatch(inputs: CreateImageInput[]): number[] {
   for (let i = 0; i < inputs.length; i++) {
     const id = ids[i];
     const input = inputs[i];
-    const { fp, tp } = writeImageFiles(id, input.name, input.data, input.thumbnail);
+    const { fp, tp } = writeImageFiles(id, input.name, input.data, input.thumbnail, input.category_id ?? null);
     updateStmt.run(toStoredPath(fp), tp ? toStoredPath(tp) : null, id);
   }
   return ids;
 }
 
 export function renameImage(id: number, name: string): void {
-  // 同步重命名硬盘文件
+  // 同步重命名硬盘文件（留在原文件夹里）
   const row = getImageData(id);
   const fp = resolveStoredPath(row?.file_path);
   if (fp && existsSync(fp)) {
-    const newFp = imageFilePath(id, name);
-    if (newFp !== fp) {
+    const newFp = imageFilePath(id, name, row?.category_id ?? null);
+    if (resolve(newFp) !== resolve(fp)) {
       try {
+        mkdirSync(dirname(newFp), { recursive: true });
         renameSync(fp, newFp);
       } catch (e) {
         console.error(`[rename] image ${id} file rename failed:`, e);
@@ -710,9 +1109,10 @@ export function batchRenameImages(ids: number[], prefix: string): void {
       const row = getImageData(id);
       const fp = resolveStoredPath(row?.file_path);
       if (fp && existsSync(fp)) {
-        const newFp = imageFilePath(id, newName);
-        if (newFp !== fp) {
+        const newFp = imageFilePath(id, newName, row?.category_id ?? null);
+        if (resolve(newFp) !== resolve(fp)) {
           try {
+            mkdirSync(dirname(newFp), { recursive: true });
             renameSync(fp, newFp);
             stmt.run(newName, id);
             db.prepare(
@@ -740,7 +1140,8 @@ export function updateImageData(
   const storedFp = resolveStoredPath(row?.file_path);
   const fp = storedFp && existsSync(storedFp)
     ? storedFp
-    : imageFilePath(id, row?.name ?? `image_${id}`);
+    : imageFilePath(id, row?.name ?? `image_${id}`, row?.category_id ?? null);
+  mkdirSync(dirname(fp), { recursive: true });
   writeFileSync(fp, input.data);
   // 未显式提供缩略图时用新原图自动生成（图片被替换后缩略图必须同步更新）
   const thumbBuf = input.thumbnail && input.thumbnail.length > 0 ? input.thumbnail : downscalePng(input.data, THUMB_MAX);
@@ -762,20 +1163,201 @@ export function updateImageData(
   ).run(toStoredPath(fp), tp ? toStoredPath(tp) : null, input.width, input.height, id);
 }
 
+/** 把图片移动到目标文件夹（物理文件一起搬） */
 export function moveImage(id: number, categoryId: number | null): void {
+  const row = getImageData(id);
+  if (!row) return;
+  const cur = resolveStoredPath(row.file_path);
+  const targetDir = categoryDirAbs(categoryId);
+  const target = join(targetDir, `${safeFileName(row.name)}__${id}.png`);
+  let finalPath = target;
+  if (cur && existsSync(cur) && resolve(cur) !== resolve(target)) {
+    try {
+      mkdirSync(targetDir, { recursive: true });
+      finalPath = existsSync(target) ? uniqueFilePath(targetDir, `${safeFileName(row.name)}__${id}.png`) : target;
+      renameSync(cur, finalPath);
+    } catch (e) {
+      console.error(`[move] image ${id} file move failed:`, e);
+      finalPath = cur;
+    }
+  }
   db.prepare(
-    `UPDATE images SET category_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-  ).run(categoryId, id);
+    `UPDATE images SET category_id = ?, file_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+  ).run(categoryId, toStoredPath(finalPath), id);
 }
 
 export function batchMoveImages(ids: number[], categoryId: number | null): void {
-  const stmt = db.prepare(
-    `UPDATE images SET category_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-  );
-  const tx = db.transaction(() => {
-    for (const id of ids) stmt.run(categoryId, id);
-  });
-  tx();
+  for (const id of ids) {
+    try {
+      moveImage(id, categoryId);
+    } catch (e) {
+      console.error(`[batch-move] image ${id} failed:`, e);
+    }
+  }
+}
+
+// ============ Videos（素材库视频） ============
+export interface VideoRow {
+  id: number;
+  name: string;
+  file_path: string;
+  category_id: number | null;
+  poster_path: string | null;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  frames: number;
+  size_bytes: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export function listVideos(categoryId?: number | null, search?: string): VideoRow[] {
+  const where: string[] = [];
+  const params: any[] = [];
+  if (categoryId !== undefined) {
+    where.push(`category_id ${categoryId === null ? "IS NULL" : "= ?"}`);
+    if (categoryId !== null) params.push(categoryId);
+  }
+  if (search) {
+    where.push(`name LIKE ? ESCAPE '\\'`);
+    params.push(`%${search}%`);
+  }
+  const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  return db
+    .prepare(`SELECT * FROM video_sources ${whereSql} ORDER BY id DESC`)
+    .all(...params) as VideoRow[];
+}
+
+export function getVideo(id: number): VideoRow | undefined {
+  return db.prepare("SELECT * FROM video_sources WHERE id = ?").get(id) as VideoRow | undefined;
+}
+
+export function createVideo(input: {
+  name: string;
+  sourcePath: string;
+  categoryId: number | null;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  frames: number;
+  sizeBytes: number;
+}): number {
+  // 先插入拿 id，再按「文件夹 + id」搬到最终位置
+  const info = db
+    .prepare(
+      `INSERT INTO video_sources (name, file_path, category_id, width, height, fps, duration, frames, size_bytes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      input.name,
+      toStoredPath(input.sourcePath),
+      input.categoryId,
+      input.width,
+      input.height,
+      input.fps,
+      input.duration,
+      input.frames,
+      input.sizeBytes
+    );
+  const id = info.lastInsertRowid as number;
+  try {
+    const ext = extname(input.sourcePath) || ".mp4";
+    const target = videoFilePath(id, input.name, input.categoryId, ext);
+    mkdirSync(dirname(target), { recursive: true });
+    if (resolve(target) !== resolve(input.sourcePath)) {
+      renameSync(input.sourcePath, target);
+    }
+    db.prepare("UPDATE video_sources SET file_path = ? WHERE id = ?").run(toStoredPath(target), id);
+  } catch (e) {
+    console.error(`[video] move into folder failed for ${id}:`, e);
+  }
+  return id;
+}
+
+export function videoPosterPath(id: number): string {
+  return join(THUMBS_DIR, `video_${id}.png`);
+}
+
+export function moveVideo(id: number, categoryId: number | null): void {
+  const row = getVideo(id);
+  if (!row) return;
+  const cur = resolveStoredPath(row.file_path);
+  const ext = cur ? extname(cur) : ".mp4";
+  const targetDir = categoryDirAbs(categoryId);
+  const target = join(targetDir, `${safeFileName(row.name)}__v${id}${ext}`);
+  let finalPath = target;
+  if (cur && existsSync(cur) && resolve(cur) !== resolve(target)) {
+    try {
+      mkdirSync(targetDir, { recursive: true });
+      finalPath = existsSync(target) ? uniqueFilePath(targetDir, `${safeFileName(row.name)}__v${id}${ext}`) : target;
+      renameSync(cur, finalPath);
+    } catch (e) {
+      console.error(`[move] video ${id} file move failed:`, e);
+      finalPath = cur;
+    }
+  }
+  db.prepare(
+    `UPDATE video_sources SET category_id = ?, file_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+  ).run(categoryId, toStoredPath(finalPath), id);
+}
+
+export function renameVideo(id: number, name: string): void {
+  const row = getVideo(id);
+  if (!row) return;
+  const cur = resolveStoredPath(row.file_path);
+  if (cur && existsSync(cur)) {
+    const ext = extname(cur);
+    const target = join(categoryDirAbs(row.category_id), `${safeFileName(name)}__v${id}${ext}`);
+    try {
+      if (resolve(target) !== resolve(cur)) renameSync(cur, target);
+      db.prepare(
+        "UPDATE video_sources SET name = ?, file_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+      ).run(name, toStoredPath(target), id);
+      return;
+    } catch (e) {
+      console.error(`[rename] video ${id} failed:`, e);
+    }
+  }
+  db.prepare("UPDATE video_sources SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(name, id);
+}
+
+export function deleteVideo(id: number): void {
+  const row = getVideo(id);
+  if (!row) return;
+  const fp = resolveStoredPath(row.file_path);
+  if (fp && existsSync(fp)) {
+    try { unlinkSync(fp); } catch { /* ignore */ }
+  }
+  const poster = resolveStoredPath(row.poster_path);
+  if (poster && existsSync(poster)) {
+    try { unlinkSync(poster); } catch { /* ignore */ }
+  }
+  db.prepare("DELETE FROM video_sources WHERE id = ?").run(id);
+}
+
+/** 文件夹树 + 每个节点的文件数（图片 + 视频，不含子文件夹） */
+export function categoryStats(): Map<number, { images: number; videos: number }> {
+  const map = new Map<number, { images: number; videos: number }>();
+  const ensure = (id: number) => {
+    let v = map.get(id);
+    if (!v) {
+      v = { images: 0, videos: 0 };
+      map.set(id, v);
+    }
+    return v;
+  };
+  const imgs = db
+    .prepare("SELECT category_id, COUNT(*) c FROM images GROUP BY category_id")
+    .all() as { category_id: number | null; c: number }[];
+  for (const r of imgs) if (r.category_id !== null) ensure(r.category_id).images = r.c;
+  const vids = db
+    .prepare("SELECT category_id, COUNT(*) c FROM video_sources GROUP BY category_id")
+    .all() as { category_id: number | null; c: number }[];
+  for (const r of vids) if (r.category_id !== null) ensure(r.category_id).videos = r.c;
+  return map;
 }
 
 function deleteImageFiles(id: number): void {

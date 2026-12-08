@@ -42,3 +42,10 @@ runtime/
 .shots/
 .vite/
 .cache/
+
+# ===== 视频转帧：生成物，不入库 =====
+data/frames/
+data/videos/
+
+# ===== 视频剪辑：导出任务生成物，不入库 =====
+data/ve/jobs/

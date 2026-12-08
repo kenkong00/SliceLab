@@ -1,0 +1,88 @@
+{
+  "format": "SliceLab.VideoToFrames",
+  "version": 2,
+  "id": 2,
+  "name": "死亡",
+  "note": "",
+  "video": {
+    "id": 4,
+    "name": "生成向左斜侧身跑步视频 (3)",
+    "width": 720,
+    "height": 720,
+    "fps": 24,
+    "duration": 10.08
+  },
+  "presets": [
+    {
+      "id": 3,
+      "name": "死亡1",
+      "params": {
+        "start": 0,
+        "end": 10.08,
+        "fps": 12,
+        "speed": 1,
+        "cropMode": "union",
+        "padding": 2,
+        "outWidth": 0,
+        "outHeight": 0,
+        "fit": "contain",
+        "alignY": "bottom",
+        "decodeMax": 1024,
+        "matteEnabled": true,
+        "matte": {
+          "engine": "basic",
+          "bgTolerance": 51,
+          "edgeSoftness": 1.2,
+          "shadowRemoval": 0,
+          "speckle": 0,
+          "keepLargest": false,
+          "erode": 2,
+          "feather": 0,
+          "whiteKill": 100,
+          "decontaminate": 100
+        }
+      },
+      "frameCount": 121,
+      "keptCount": 120,
+      "outWidth": 618,
+      "outHeight": 720,
+      "status": "ready"
+    },
+    {
+      "id": 4,
+      "name": "死亡动画",
+      "params": {
+        "start": 0,
+        "end": 10.08,
+        "fps": 12,
+        "speed": 1,
+        "cropMode": "union",
+        "padding": 2,
+        "outWidth": 0,
+        "outHeight": 0,
+        "fit": "contain",
+        "alignY": "bottom",
+        "decodeMax": 1024,
+        "matteEnabled": true,
+        "matte": {
+          "engine": "basic",
+          "bgTolerance": 46,
+          "edgeSoftness": 3.3000000000000003,
+          "shadowRemoval": 55,
+          "speckle": 24,
+          "keepLargest": false,
+          "erode": 0,
+          "feather": 0,
+          "whiteKill": 100,
+          "decontaminate": 90
+        }
+      },
+      "frameCount": 121,
+      "keptCount": 121,
+      "outWidth": 574,
+      "outHeight": 714,
+      "status": "ready"
+    }
+  ],
+  "savedAt": "2026-12-05T17:34:13.071Z"
+}

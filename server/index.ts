@@ -25,6 +25,7 @@ import {
   batchDeleteImages,
   getImagesByIds,
   migrateBlobsToDisk,
+  migrateLibraryFiles,
   buildThumbnail,
   listImageIdsMissingThumb,
   type ImageRow,
@@ -32,6 +33,13 @@ import {
 } from "./db.js";
 import { packAtlas, packAtlasAsZip, defaultPackOptions, type PackOptions } from "./atlas.js";
 import { mountUiSystem } from "./ui-system.js";
+import { mountGameSystem } from "./game-system.js";
+import { mountVideoSystem } from "./video-system.js";
+import { mountImageSystem } from "./image-system.js";
+import { mountVeSystem } from "./video-editor.js";
+import { mountLibrarySystem } from "./library.js";
+import { mountFileLibrarySystem } from "./file-library.js";
+import { probeImageSize } from "./image-size.js";
 
 const app = express();
 const PORT = 5181;
@@ -45,9 +53,29 @@ const upload = multer({ storage: multer.memoryStorage() });
 
 // ============ 启动时迁移 BLOB 到硬盘 ============
 migrateBlobsToDisk();
+// 旧素材平铺在 data/library 根目录 → 搬进各自分类对应的文件夹
+migrateLibraryFiles();
+
+// ============ 挂载素材库（文件夹 = 分类） ============
+mountLibrarySystem(app);
 
 // ============ 挂载 UI 系统 ============
 mountUiSystem(app);
+
+// ============ 挂载游戏工坊 ============
+mountGameSystem(app);
+
+// ============ 挂载视频转帧动画 ============
+mountVideoSystem(app);
+
+// ============ 挂载图片转帧（雪碧图切帧） ============
+mountImageSystem(app);
+
+// ============ 挂载视频剪辑台（精准分割 / 多段拼接） ============
+mountVeSystem(app);
+
+// ============ 文件库（汇总各工具保存的工程文件） ============
+mountFileLibrarySystem(app);
 
 // ============ 错误处理中间件 ============
 function asyncHandler(
@@ -246,7 +274,7 @@ app.post(
       : null;
     const name = req.body.name || req.file.originalname;
     // 解析图片尺寸（支持 PNG/JPEG/GIF/WebP/BMP）
-    const dims = parseImageSize(req.file.buffer);
+    const dims = probeImageSize(req.file.buffer);
     if (!dims) {
       return res.status(400).json({ error: "无效的图片文件" });
     }

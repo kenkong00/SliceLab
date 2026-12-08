@@ -7,8 +7,13 @@ import BatchActionBar from "@/components/BatchActionBar";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import ProgressOverlay from "@/components/ProgressOverlay";
 import LibraryView from "@/components/LibraryView";
+import FileLibraryView, { type FileLibraryItem } from "@/components/FileLibraryView";
 import AtlasBuilderView from "@/components/AtlasBuilderView";
 import UIView from "@/components/ui/UIView";
+import GameStudioView from "@/components/game/GameStudioView";
+import Video2AnimView from "@/components/video/Video2AnimView";
+import VideoCutMergeView from "@/components/video/VideoCutMergeView";
+import Image2AnimView from "@/components/image/Image2AnimView";
 import { useImageStore } from "@/store/useImageStore";
 import { useImageProcessor } from "@/hooks/useImageProcessor";
 import { api, type ImageMeta } from "@/lib/api";
@@ -19,14 +24,19 @@ import {
   Layers3,
   Boxes,
   LayoutTemplate,
+  Gamepad2,
+  Film,
+  LayoutGrid,
   Library,
+  Link2,
+  FolderOpen,
   X,
   Loader2,
   Image as ImageIcon,
 } from "lucide-react";
 import type { RGBColor } from "@/types";
 
-type Tab = "workspace" | "library" | "atlas" | "ui";
+type Tab = "workspace" | "library" | "files" | "atlas" | "ui" | "game" | "video" | "image" | "ve";
 
 export default function App() {
   const {
@@ -40,6 +50,23 @@ export default function App() {
   const { process, processBatch } = useImageProcessor();
 
   const [tab, setTab] = useState<Tab>("workspace");
+  const [videoTarget, setVideoTarget] = useState<{
+    videoId?: number;
+    docId?: number;
+    key: number;
+  } | null>(null);
+  const [imageTarget, setImageTarget] = useState<{
+    imageId?: number;
+    docId?: number;
+    key: number;
+  } | null>(null);
+  const [veTarget, setVeTarget] = useState<{
+    videoId?: number;
+    projectId?: number;
+    key: number;
+  } | null>(null);
+  const [gameTarget, setGameTarget] = useState<{ projectId?: number; key: number } | null>(null);
+  const [uiTarget, setUiTarget] = useState<{ schemeId?: number; key: number } | null>(null);
   const [isPicking, setIsPicking] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -102,6 +129,35 @@ export default function App() {
 
   const baseName = fileName.replace(/\.[^.]+$/, "") || "elements";
 
+  const switchTab = (next: Tab) => {
+    if (next !== "video") setVideoTarget(null);
+    if (next !== "image") setImageTarget(null);
+    if (next !== "ve") setVeTarget(null);
+    if (next !== "game") setGameTarget(null);
+    if (next !== "ui") setUiTarget(null);
+    setTab(next);
+  };
+
+  const openLibraryFile = (item: FileLibraryItem) => {
+    const key = Date.now();
+    if (item.kind === "i2f") {
+      setImageTarget({ docId: item.id, key });
+      setTab("image");
+    } else if (item.kind === "v2f") {
+      setVideoTarget({ docId: item.id, key });
+      setTab("video");
+    } else if (item.kind === "ve") {
+      setVeTarget({ projectId: item.id, key });
+      setTab("ve");
+    } else if (item.kind === "game") {
+      setGameTarget({ projectId: item.id, key });
+      setTab("game");
+    } else if (item.kind === "ui") {
+      setUiTarget({ schemeId: item.id, key });
+      setTab("ui");
+    }
+  };
+
   return (
     <div className="h-full flex flex-col">
       {/* 顶部导航 */}
@@ -119,11 +175,11 @@ export default function App() {
                 SliceLab
                 <span className="badge bg-accent/10 text-accent border border-accent/30">
                   <Sparkles size={9} />
-                  v2.0
+                  v3.2
                 </span>
               </h1>
               <p className="text-[11px] text-fg-dim font-mono">
-                图像元素拆分器 · 素材库 · 图集打包
+                图像元素拆分器 · 素材库 · 文件库 · 图集打包 · 游戏工坊 · 视频转帧 · 图片转帧 · 视频剪辑
               </p>
             </div>
           </div>
@@ -132,27 +188,57 @@ export default function App() {
           <nav className="flex items-center gap-1 bg-ink-900 border border-ink-700 rounded-lg p-1">
             <TabButton
               active={tab === "workspace"}
-              onClick={() => setTab("workspace")}
+              onClick={() => switchTab("workspace")}
               icon={<Scissors size={13} strokeWidth={1.8} />}
               label="工作台"
             />
             <TabButton
               active={tab === "library"}
-              onClick={() => setTab("library")}
+              onClick={() => switchTab("library")}
               icon={<Layers3 size={13} strokeWidth={1.8} />}
               label="素材库"
             />
             <TabButton
+              active={tab === "files"}
+              onClick={() => switchTab("files")}
+              icon={<FolderOpen size={13} strokeWidth={1.8} />}
+              label="文件库"
+            />
+            <TabButton
               active={tab === "atlas"}
-              onClick={() => setTab("atlas")}
+              onClick={() => switchTab("atlas")}
               icon={<Boxes size={13} strokeWidth={1.8} />}
               label="图集打包"
             />
             <TabButton
               active={tab === "ui"}
-              onClick={() => setTab("ui")}
+              onClick={() => switchTab("ui")}
               icon={<LayoutTemplate size={13} strokeWidth={1.8} />}
               label="UI拼装"
+            />
+            <TabButton
+              active={tab === "game"}
+              onClick={() => switchTab("game")}
+              icon={<Gamepad2 size={13} strokeWidth={1.8} />}
+              label="游戏工坊"
+            />
+            <TabButton
+              active={tab === "video"}
+              onClick={() => switchTab("video")}
+              icon={<Film size={13} strokeWidth={1.8} />}
+              label="视频转帧"
+            />
+            <TabButton
+              active={tab === "image"}
+              onClick={() => switchTab("image")}
+              icon={<LayoutGrid size={13} strokeWidth={1.8} />}
+              label="图片转帧"
+            />
+            <TabButton
+              active={tab === "ve"}
+              onClick={() => switchTab("ve")}
+              icon={<Link2 size={13} strokeWidth={1.8} />}
+              label="视频剪辑"
             />
           </nav>
 
@@ -181,13 +267,53 @@ export default function App() {
       </header>
 
       {/* 主内容 */}
-      <main className={`flex-1 overflow-hidden ${tab === "ui" ? "" : "p-4"}`}>
+      <main
+        className={`flex-1 overflow-hidden ${
+          tab === "ui" || tab === "game" || tab === "video" || tab === "image" || tab === "ve" || tab === "files" ? "" : "p-4"
+        }`}
+      >
         {tab === "library" ? (
-          <LibraryView />
+          <LibraryView
+            onOpenVideoDoc={(videoId) => {
+              setVideoTarget({ videoId, key: Date.now() });
+              setTab("video");
+            }}
+            onOpenImageDoc={(imageId) => {
+              setImageTarget({ imageId, key: Date.now() });
+              setTab("image");
+            }}
+            onOpenVideoEditor={(videoId) => {
+              setVeTarget({ videoId, key: Date.now() });
+              setTab("ve");
+            }}
+          />
+        ) : tab === "files" ? (
+          <FileLibraryView onOpen={openLibraryFile} />
         ) : tab === "atlas" ? (
           <AtlasBuilderView />
         ) : tab === "ui" ? (
-          <UIView />
+          <UIView key={uiTarget?.key ?? "ui-default"} initialSchemeId={uiTarget?.schemeId} />
+        ) : tab === "game" ? (
+          <GameStudioView key={gameTarget?.key ?? "game-default"} initialProjectId={gameTarget?.projectId} />
+        ) : tab === "video" ? (
+          <Video2AnimView
+            key={videoTarget?.key ?? "video-default"}
+            initialVideoId={videoTarget?.videoId}
+            initialDocId={videoTarget?.docId}
+          />
+        ) : tab === "image" ? (
+          <Image2AnimView
+            key={imageTarget?.key ?? "image-default"}
+            initialImageId={imageTarget?.imageId}
+            initialDocId={imageTarget?.docId}
+          />
+        ) : tab === "ve" ? (
+          <VideoCutMergeView
+            key={veTarget?.key ?? "ve-default"}
+            initialVideoId={veTarget?.videoId}
+            initialProjectId={veTarget?.projectId}
+            onInitialHandled={() => setVeTarget(null)}
+          />
         ) : !originalImage ? (
           <div className="h-full flex items-center justify-center">
             <div className="w-full max-w-4xl">
@@ -292,14 +418,15 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs transition-all ${
+      title={label}
+      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs transition-all whitespace-nowrap ${
         active
           ? "bg-accent text-ink-950 font-medium"
           : "text-fg-muted hover:text-fg hover:bg-ink-800"
       }`}
     >
       {icon}
-      {label}
+      <span className="hidden xl:inline">{label}</span>
     </button>
   );
 }
@@ -308,7 +435,7 @@ function FeatureRow() {
   const features = [
     { title: "智能去背景", desc: "自动识别纯色背景并移除" },
     { title: "白边优化", desc: "颜色去污染 + Alpha 收缩" },
-    { title: "素材库", desc: "SQLite 入库管理 + 分类" },
+    { title: "素材库", desc: "文件夹分类 · 真实落盘" },
     { title: "图集打包", desc: "MaxRects 排版 + Cocos plist" },
   ];
   return (

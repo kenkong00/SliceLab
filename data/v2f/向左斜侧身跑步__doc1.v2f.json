@@ -1,0 +1,55 @@
+{
+  "format": "SliceLab.VideoToFrames",
+  "version": 2,
+  "id": 1,
+  "name": "向左斜侧身跑步",
+  "note": "",
+  "video": {
+    "id": 1,
+    "name": "向左斜侧身跑步",
+    "width": 720,
+    "height": 720,
+    "fps": 24,
+    "duration": 10.08
+  },
+  "presets": [
+    {
+      "id": 1,
+      "name": "向左斜侧身跑步",
+      "params": {
+        "start": 0.5,
+        "end": 3.5,
+        "fps": 12,
+        "speed": 1,
+        "cropMode": "union",
+        "padding": 2,
+        "outWidth": 256,
+        "outHeight": 256,
+        "fit": "contain",
+        "alignY": "bottom",
+        "decodeMax": 1024,
+        "matteEnabled": true,
+        "matte": {
+          "bgTolerance": 34,
+          "edgeSoftness": 55,
+          "shadowRemoval": 45,
+          "speckle": 24,
+          "keepLargest": false,
+          "erode": 0,
+          "feather": 1,
+          "whiteKill": 65,
+          "decontaminate": 80,
+          "mode": "auto",
+          "tolerance": 46,
+          "shadow": 55
+        }
+      },
+      "frameCount": 36,
+      "keptCount": 36,
+      "outWidth": 256,
+      "outHeight": 256,
+      "status": "synced"
+    }
+  ],
+  "savedAt": "2026-12-04T14:34:04.042Z"
+}

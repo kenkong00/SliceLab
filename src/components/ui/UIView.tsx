@@ -1,7 +1,7 @@
 // UIView：UI 管理主视图（列表模式 + 编辑器模式）
 // 列表模式：方案列表 + 分类管理（localStorage）+ 批量操作
 // 编辑器模式：UITopToolbar + UIEditorCanvas + UIWidgetBar + 右侧面板(素材库/属性/图层)
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { schemeApi, type UiSchemeMeta } from "@/lib/uiApi";
 import { useUiEditorStore } from "@/store/useUiEditorStore";
 import ConfirmDialog from "@/components/ConfirmDialog";
@@ -48,11 +48,12 @@ function saveMapping(m: Record<number, string>) {
 type Mode = "list" | "editor";
 type RightTab = "asset" | "properties" | "layers";
 
-export default function UIView() {
+export default function UIView({ initialSchemeId }: { initialSchemeId?: number }) {
   const [mode, setMode] = useState<Mode>("list");
   const [loading, setLoading] = useState(false);
   const [schemes, setSchemes] = useState<UiSchemeMeta[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const openInitialRef = useRef(false);
 
   // 分类
   const [categories, setCategories] = useState<UiCategory[]>(loadCategories);
@@ -176,8 +177,15 @@ export default function UIView() {
     }
   };
 
-  const doDeleteScheme = async () => {
-    if (!deleteSchemeTarget) return;
+  useEffect(() => {
+    if (!initialSchemeId || openInitialRef.current) return;
+    const hit = schemes.find((s) => s.id === initialSchemeId);
+    if (!hit) return;
+    openInitialRef.current = true;
+    void editScheme(hit);
+  }, [initialSchemeId, schemes, editScheme]);
+
+  const doDeleteScheme = async () => {    if (!deleteSchemeTarget) return;
     try {
       await schemeApi.delete(deleteSchemeTarget.id);
       const nextMap = { ...schemeCatMap };
